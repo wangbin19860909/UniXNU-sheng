@@ -4,15 +4,19 @@ on:
   workflow_dispatch:
 
 jobs:
+  probe-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - run: uname -a
   probe-macos-26:
     runs-on: macos-26
     steps:
-      - run: uname -a && sw_vers && sysctl -n machdep.cpu.brand_string
+      - run: uname -a && sw_vers
   probe-macos-26-intel:
     runs-on: macos-26-intel
     steps:
-      - run: uname -a && sw_vers && sysctl -n machdep.cpu.brand_string
+      - run: uname -a && sw_vers
   probe-macos-15:
     runs-on: macos-15
     steps:
-      - run: uname -a && sw_vers && sysctl -n machdep.cpu.brand_string
+      - run: uname -a && sw_vers
