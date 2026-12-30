@@ -185,17 +185,33 @@ jobs:
         run: |
           echo "=== before ==="; df -h /System/Volumes/Data / | cat
           KEEP_APP=$(dirname $(dirname "$DEVELOPER_DIR"))
-          echo "keeping Xcode: $KEEP_APP"
+          KEEP_REAL=$(python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$KEEP_APP")
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR"
+          echo "keeping Xcode: $KEEP_APP -> real $KEEP_REAL"
           for app in /Applications/Xcode*.app; do
-            [ "$app" = "$KEEP_APP" ] && continue
-            echo "removing $app"
+            [ -e "$app" ] || continue
+            APP_REAL=$(python3 -c "import os,sys; print(os.path.realpath(sys.argv[1]))" "$app")
+            if [ "$APP_REAL" = "$KEEP_REAL" ]; then
+              echo "  keep $app (same as selected)"
+              continue
+            fi
+            # 也保留与选中项互为父子目录的
+            case "$KEEP_REAL" in "$APP_REAL"/*) echo "  keep $app (parent of selected)"; continue;; esac
+            case "$APP_REAL" in "$KEEP_REAL"/*) echo "  keep $app (child of selected)"; continue;; esac
+            echo "  removing $app (real $APP_REAL)"
             sudo rm -rf "$app" || true
           done
+          # 立即验证选中的 Xcode 仍然可用，失败就早报错而不是几步之后
+          if [ ! -d "$DEVELOPER_DIR" ]; then
+            echo "::error::DEVELOPER_DIR vanished after cleanup: $DEVELOPER_DIR"
+            ls -la /Applications/ | head -20 || true
+            exit 1
+          fi
+          echo "verified DEVELOPER_DIR present: $DEVELOPER_DIR"
           sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* 2>/dev/null || true
           sudo rm -rf "$HOME/Library/Developer/CoreSimulator" 2>/dev/null || true
           sudo rm -rf "$HOME/Library/Caches" 2>/dev/null || true
           brew cleanup -s --prune=all 2>/dev/null || true
-          sudo rm -rf /usr/local/Homebrew/Library/Homebrew/vendor/portable-ruby 2>/dev/null || true
           echo "=== after ==="; df -h /System/Volumes/Data / | cat
 
       - name: Restore build inputs
