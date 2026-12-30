@@ -181,6 +181,23 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
+      - name: Free disk space
+        run: |
+          echo "=== before ==="; df -h /System/Volumes/Data / | cat
+          KEEP_APP=$(dirname $(dirname "$DEVELOPER_DIR"))
+          echo "keeping Xcode: $KEEP_APP"
+          for app in /Applications/Xcode*.app; do
+            [ "$app" = "$KEEP_APP" ] && continue
+            echo "removing $app"
+            sudo rm -rf "$app" || true
+          done
+          sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* 2>/dev/null || true
+          sudo rm -rf "$HOME/Library/Developer/CoreSimulator" 2>/dev/null || true
+          sudo rm -rf "$HOME/Library/Caches" 2>/dev/null || true
+          brew cleanup -s --prune=all 2>/dev/null || true
+          sudo rm -rf /usr/local/Homebrew/Library/Homebrew/vendor/portable-ruby 2>/dev/null || true
+          echo "=== after ==="; df -h /System/Volumes/Data / | cat
+
       - name: Restore build inputs
         id: build-cache
         uses: actions/cache/restore@v4
