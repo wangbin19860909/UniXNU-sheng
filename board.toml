@@ -14,7 +14,11 @@
 
 
 ["userdata"]
-"first_lba" = 3094592
+# 8 GiB / 256 GiB SKU: userdata GPT entry starts at LBA 7551040 of 4096-byte blocks
+# (512-byte sector 60408320 / 8), ending at LBA 64007162 -> 231244279808 bytes (215.36 GiB),
+# measured on the tablet (fastboot getvar partition-size:userdata -> 0x35D73BB000).
+# The upstream 12 GiB / 256 GiB tablet starts at LBA 3094592 (232.36 GiB).
+"first_lba" = 7551040
 "last_lba" = 64007162
 "lba_bytes" = 4096
 
