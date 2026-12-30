@@ -32,8 +32,10 @@ ROOT = Path(__file__).resolve().parents[1]
 VOLUMES = ROOT / '.cache/firmware/target-volumes'
 OUT = ROOT / 'build/userdata-root'
 MIB = 1024 * 1024
-# LUN 0 GPT entry 28 "userdata", read from the tablet (docs/native-ufs.md): LBAs 0x2f3840..0x3d0abfa
-USERDATA_BYTES = (0x3d0abfa - 0x2f3840 + 1) * 4096
+# LUN 0 GPT entry 28 "userdata". The upstream 12 GiB / 256 GiB tablet spans LBAs 0x2f3840..0x3d0abfa
+# (232.36 GiB). This unit is the 8 GiB / 256 GiB SKU: fastboot getvar partition-size:userdata reports
+# 0x35D73BB000 = 231244279808 bytes (215.36 GiB), starting at LBA 7551040 of 4096-byte blocks.
+USERDATA_BYTES = 231244279808
 WINDOWS = (('OS', '044-76040-038.dmg'), ('SystemOS', '044-76034-038.dmg'))
 CHUNK = 8 * MIB
 
