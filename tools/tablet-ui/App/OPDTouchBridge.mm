@@ -248,6 +248,9 @@ static uint32_t shengResolveBuiltinDisplayIDObjC(void) {
         }
     }
     [self updateExternalKeyboardCount];
+    // Force one detection at startup so the menu is correct from the first open, and so the
+    // diagnostic below is produced even if no HID notification ever arrives.
+    [self updateExternalKeyboardCount];
 }
 
 #pragma mark - Route B1 kernel ShengVkbdDevice (Feature Report 7)
@@ -888,6 +891,10 @@ static BOOL shengExcludedHIDDevice(IOHIDDeviceRef dev) {
     if (shengHIDBoolProp(dev, CFSTR("ShengVkbdKbd")) || shengHIDBoolProp(dev, CFSTR("ShengVkbdCtrl"))) return YES;
     NSString *product = shengHIDStringProp(dev, CFSTR("Product"));
     if ([product isEqualToString:@"Sheng Virtual Keyboard"] || [product isEqualToString:@"Sheng Keyboard Control"]) return YES;
+    // The kernel's own offline HID probe and touch digitizer are not external keyboards.
+    // Counting them made a boot with no keyboard attached report "hardware keyboard
+    // attached", so the lock screen skipped the soft keyboard entirely.
+    if ([product hasPrefix:@"Offline"]) return YES;
     io_service_t svc = IOHIDDeviceGetService(dev);
     if (svc) {
         if (shengServiceClassIs(svc, @"NativeHidInput") ||
@@ -956,6 +963,17 @@ static int shengCountKeyboardInterfacesFallback(void) {
         IOObjectRetain(entry);
         io_service_t device = IO_OBJECT_NULL;
         if (page == 0x01 && usage == 0x06) {
+            // Skip the kernel's offline HID probe / touch digitizer: they report usage 1:6
+            // but are not external keyboards, and counting them makes the lock screen think
+            // a hardware keyboard is attached when none is.
+            CFTypeRef pr = IORegistryEntryCreateCFProperty(iface, CFSTR("Product"), kCFAllocatorDefault, 0);
+            if (pr) {
+                if (CFGetTypeID(pr) == CFStringGetTypeID()) {
+                    NSString *pn = (__bridge NSString *)pr;
+                    if ([pn hasPrefix:@"Offline"]) { CFRelease(pr); IOObjectRelease(entry); IOObjectRelease(iface); continue; }
+                }
+                CFRelease(pr);
+            }
             for (int depth = 0; depth < 6 && entry != IO_OBJECT_NULL; depth++) {
                 if (shengServiceClassIs(entry, @"IOHIDDevice")) { device = entry; break; }
                 io_registry_entry_t parent = IO_OBJECT_NULL;
@@ -983,6 +1001,57 @@ static int shengCountKeyboardInterfacesFallback(void) {
     return count;
 }
 
+// Counts external keyboards by walking the IORegistry for IOHIDDevice nodes whose primary
+// usage is Keyboard (1:6), excluding this app's own virtual keyboard devices.
+//
+// This is the path that actually works on sheng. IOHIDManager cannot be opened here
+// (IOHIDManagerOpen fails with kIOReturnNotPermitted, and even when it opens its live-device
+// set does not include the USB keyboard), and the older IOHIDInterface fallback also returns
+// 0 for a Type-C keyboard — measured on sheng: a USB Keyboard (vid=6700 pid=24580,
+// PrimaryUsagePage=1 PrimaryUsage=6) was present and correctly identified as COUNTED by
+// this scan, while the count stayed 0 because the other two paths missed it.
+static int shengCountExternalKeyboardsViaRegistry(void) {
+    io_iterator_t it = IO_OBJECT_NULL;
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it) != KERN_SUCCESS ||
+        it == IO_OBJECT_NULL) return 0;
+    int count = 0;
+    io_service_t svc;
+    while ((svc = IOIteratorNext(it)) != IO_OBJECT_NULL) {
+        int page = regIntProp(svc, "PrimaryUsagePage");
+        int usage = regIntProp(svc, "PrimaryUsage");
+        if (page == 1 && usage == 6) {
+            int vid = regIntProp(svc, "VendorID");
+            int pid = regIntProp(svc, "ProductID");
+            BOOL excluded = NO;
+            CFTypeRef pr = IORegistryEntryCreateCFProperty(svc, CFSTR("Product"), kCFAllocatorDefault, 0);
+            if (pr) {
+                if (CFGetTypeID(pr) == CFStringGetTypeID()) {
+                    NSString *pn = (__bridge NSString *)pr;
+                    if ([pn isEqualToString:@"Sheng Virtual Keyboard"] ||
+                        [pn isEqualToString:@"Sheng Keyboard Control"]) excluded = YES;
+                }
+                CFRelease(pr);
+            }
+            if (vid == 0x0627 && pid == 0x0001) excluded = YES;   // ShengVkbdDevice keyboard
+            if (vid == 0x27c6 && pid == 0x9969) excluded = YES;   // ShengVkbdDevice control
+            if (regIntProp(svc, "ShengVkbdKbd") == 1 || regIntProp(svc, "ShengVkbdCtrl") == 1) excluded = YES;
+            // The kernel's own offline HID probe is not an external keyboard either.
+            CFTypeRef pr2 = IORegistryEntryCreateCFProperty(svc, CFSTR("Product"), kCFAllocatorDefault, 0);
+            if (pr2) {
+                if (CFGetTypeID(pr2) == CFStringGetTypeID()) {
+                    NSString *pn = (__bridge NSString *)pr2;
+                    if ([pn hasPrefix:@"Offline"]) excluded = YES;
+                }
+                CFRelease(pr2);
+            }
+            if (!excluded) count++;
+        }
+        IOObjectRelease(svc);
+    }
+    IOObjectRelease(it);
+    return count;
+}
+
 - (void)updateExternalKeyboardCount {
     int count = 0;
     if (_hidMgr && _liveHidDevices) {
@@ -993,6 +1062,49 @@ static int shengCountKeyboardInterfacesFallback(void) {
         }
     } else {
         count = shengCountKeyboardInterfacesFallback();
+    }
+    // The registry walk is authoritative on sheng; the other two paths miss Type-C keyboards.
+    int registryCount = shengCountExternalKeyboardsViaRegistry();
+    if (registryCount > count) count = registryCount;
+    // Diagnostic: report every keyboard-shaped HID device and why it was or was not
+    // counted, so "外接物理键盘：未连接" can be traced instead of guessed at.
+    {
+        io_iterator_t it = IO_OBJECT_NULL;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it) == KERN_SUCCESS && it != IO_OBJECT_NULL) {
+            io_service_t svc;
+            while ((svc = IOIteratorNext(it)) != IO_OBJECT_NULL) {
+                NSString *product = nil;
+                CFTypeRef pr = IORegistryEntryCreateCFProperty(svc, CFSTR("Product"), kCFAllocatorDefault, 0);
+                if (pr) {
+                    if (CFGetTypeID(pr) == CFStringGetTypeID()) product = (__bridge NSString *)pr;
+                }
+                int vid = regIntProp(svc, "VendorID");
+                int pid = regIntProp(svc, "ProductID");
+                int page = regIntProp(svc, "PrimaryUsagePage");
+                int usage = regIntProp(svc, "PrimaryUsage");
+                if (page == 1 && usage == 6) {
+                    BOOL excluded = NO;
+                    if (pr && CFGetTypeID(pr) == CFStringGetTypeID()) {
+                        NSString *pn = (__bridge NSString *)pr;
+                        if ([pn isEqualToString:@"Sheng Virtual Keyboard"] || [pn isEqualToString:@"Sheng Keyboard Control"]) excluded = YES;
+                    }
+                    if (vid == 0x0627 && pid == 0x0001) excluded = YES;
+                    if (vid == 0x27c6 && pid == 0x9969) excluded = YES;
+                    if (regIntProp(svc, "ShengVkbdKbd") == 1 || regIntProp(svc, "ShengVkbdCtrl") == 1) excluded = YES;
+                    // Logged to stdout, which the LaunchAgent redirects to ~/Library/Logs/ShengTabletUI.log
+                    fprintf(stdout, "[sheng-kbd] HID keyboard device: product=%s vid=%d pid=%d page=%d usage=%d -> %s\n",
+                            product ? product.UTF8String : "(null)", vid, pid, page, usage,
+                            excluded ? "EXCLUDED (virtual)" : "COUNTED");
+                    fflush(stdout);
+                }
+                if (pr) CFRelease(pr);
+                IOObjectRelease(svc);
+            }
+            IOObjectRelease(it);
+        }
+        fprintf(stdout, "[sheng-kbd] external keyboard count=%d managerOpen=%d liveDevices=%d\n",
+                count, _hidMgr != NULL, (int)[_liveHidDevices count]);
+        fflush(stdout);
     }
     _extKbdCount = count;
     BOOL ext = (count > 0);

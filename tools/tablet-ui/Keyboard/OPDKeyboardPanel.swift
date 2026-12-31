@@ -1085,6 +1085,40 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     let inputSources = OPDInputSourceManager()
+
+    /// Re-runs the keyboard's own layout after its views have been re-parented into another
+    /// window (the lock screen's space window). The top bar and candidate grid are built
+    /// with a .zero frame and only receive their real frames here, so without this call a
+    /// re-parented keyboard renders incomplete — observed on sheng in the lock space.
+    /// Re-parents the keyboard's views back into its own Aqua window after they were moved
+    /// into the lock screen's window space.
+    ///
+    /// Hosting in the lock space removes the container from its original panel, so leaving
+    /// the lock space without putting it back leaves the keyboard orphaned and invisible —
+    /// observed on sheng: the keyboard worked on the lock screen but never reappeared on the
+    /// desktop after unlocking.
+    func restoreFromLockScreen(size: NSSize) {
+        panel.contentView = containerView
+        containerView.frame = NSRect(origin: .zero, size: size)
+        panel.setFrame(NSRect(origin: panel.frame.origin, size: size), display: false)
+        layoutContainerSubviews(in: size)
+        containerView.needsLayout = true
+        containerView.layoutSubtreeIfNeeded()
+    }
+
+    func relayoutForLockScreen(size: NSSize) {
+        containerView.frame = NSRect(origin: .zero, size: size)
+        layoutContainerSubviews(in: size)
+        containerView.needsLayout = true
+        containerView.layoutSubtreeIfNeeded()
+    }
+
+    /// The keyboard's own view hierarchy (backdrop + top bar + keys + candidates).
+    ///
+    /// Exposed so the lock screen can host it: the panel itself is an ordinary Aqua window
+    /// and cannot be shown in the lock screen's window space, so the views have to be
+    /// re-parented into a lock-space window instead.
+    var keyboardContentView: NSView { containerView }
     weak var bridge: OPDTouchBridge?
     weak var focusMonitor: OPDFocusMonitor?
     var onAutoPopupSettingChanged: ((Bool) -> Void)?

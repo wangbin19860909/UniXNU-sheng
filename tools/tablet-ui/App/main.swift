@@ -6,6 +6,7 @@ import AppKit
 import Carbon.HIToolbox
 import Combine
 import CoreGraphics
+import SwiftUI
 
 @MainActor
 final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -17,6 +18,7 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusMenu: NSMenu!
     private var hotKeyRef: EventHotKeyRef?
     private var cancellables = Set<AnyCancellable>()
+    private let lockScreenHost = ShengLockScreenKeyboardHost()
     private var edgeCapsuleOverride: Bool?
 
     private var isLoginWindowSession: Bool {
@@ -60,6 +62,16 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             kbd.showEdgeCapsule = true
         }
 
+        // Host the keyboard in the lock screen's window space when the screen locks.
+        // The lock screen is its own window space, so raising the keyboard's window level
+        // is not enough (measured: the app kept rendering while nothing was visible).
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenDidLock),
+            name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(screenDidUnlock),
+            name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+
         if isLoginWindowSession {
             // LoginWindow (root) session: no NSStatusItem (no SystemUIServer on loginwindow),
             // relax log permissions so Aqua instance can also write, and show keyboard explicitly.
@@ -84,6 +96,15 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 if connected && self.kbd.silenceOnExternalKeyboard && self.kbd.isVisible {
                     self.kbd.hide(animated: true)
+                }
+                // The lock screen is the case that matters most: plugging in a hardware
+                // keyboard while the screen is locked must take the soft keyboard off the
+                // password field immediately, not at the next lock.
+                if connected && self.lockScreenHost.isHosted {
+                    print("[ShengTabletUI] hardware keyboard connected, leaving lock space")
+                    fflush(stdout)
+                    self.lockScreenHost.leave()
+                    self.kbd.restoreFromLockScreen(size: NSSize(width: 980, height: 336))
                 }
             }
         }
@@ -289,12 +310,86 @@ final class ShengAppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showKeyboardInLoginWindow()
     }
 
+    @objc private func screenDidLock() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lockScreenHost.setLockActive(true)
+            // With a hardware keyboard attached the software keyboard is not needed on the
+            // lock screen — it would only cover the password field. Re-read the device list
+            // first, so a keyboard plugged in after login is honoured too.
+            self.bridge.refreshNow()
+            if self.bridge.hasExternalHardwareKeyboard {
+                print("[ShengTabletUI] lock screen: hardware keyboard attached, skipping soft keyboard")
+                fflush(stdout)
+                return
+            }
+            self.hostKeyboardInLockSpace()
+        }
+    }
+
+    @objc private func screenDidUnlock() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // Leave the lock space, or the keyboard stays trapped there and desktop
+            // summoning silently breaks. The views were re-parented into the lock-space
+            // window, so they must also be put back into the keyboard's own Aqua panel —
+            // otherwise the keyboard is orphaned and never reappears after unlocking.
+            self.lockScreenHost.reconcile(screenIsLocked: false)
+            let size = NSSize(width: 980, height: 336)
+            self.kbd.restoreFromLockScreen(size: size)
+            print("[ShengTabletUI] keyboard restored to Aqua panel after unlock")
+            print("[ShengTabletUI] screen unlocked, hosted=\(self.lockScreenHost.isHosted)")
+            fflush(stdout)
+        }
+    }
+
+    /// Puts the keyboard into the lock screen's window space so it is visible there.
+    ///
+    /// The keyboard's own panel is an ordinary Aqua window and cannot be shown in the lock
+    /// space, so hosting a "show keyboard" button there did nothing visible even though the
+    /// button worked (measured on sheng: the tap was received and the keyboard reported
+    /// visible=true, yet nothing appeared on the lock screen). Instead the keyboard's own
+    /// view hierarchy is moved into the lock space, which is what makes it visible there.
+    private func hostKeyboardInLockSpace() {
+        kbd.showEdgeCapsule = true
+        if !lockScreenHost.isHosted {
+            // The keyboard must exist and be laid out before its view can be re-parented.
+            // show() computes the real frame (docked mode is ~980x336 on this panel, not the
+            // 656x300 the panel is constructed with) and lays out every subview.
+            kbd.show(animated: false)
+            let size = kbd.keyboardContentView.bounds.size
+            let ok = lockScreenHost.host(contentView: kbd.keyboardContentView, size: size)
+            if ok {
+                // Re-run the layout after re-parenting: the top bar and candidate grid are
+                // constructed with a .zero frame and only get their real frames from
+                // layoutContainerSubviews, so without this the hosted keyboard is incomplete.
+                kbd.relayoutForLockScreen(size: size)
+            }
+            print("[ShengTabletUI] lock-screen host -> \(ok ? "attached" : "failed") size=\(size) supported=\(ShengLockScreenKeyboardHost.isSupported)")
+            fflush(stdout)
+        }
+    }
+
+    @objc private func showKeyboardFromLockScreen() {
+        bridge.refreshNow()
+        kbd.show(animated: false)
+        print("[ShengTabletUI] keyboard summoned from lock screen, visible=\(kbd.isVisible)")
+        fflush(stdout)
+    }
+
     @objc private func appDidBecomeActive() {
         bridge.refreshNow()
     }
 
     private func showKeyboardInLoginWindow() {
         bridge.refreshNow()
+        // Same rule as the lock screen: a hardware keyboard makes the soft keyboard
+        // unnecessary, and it would cover the password field.
+        if bridge.hasExternalHardwareKeyboard {
+            print("[ShengTabletUI] login window: hardware keyboard attached, skipping soft keyboard")
+            fflush(stdout)
+            return
+        }
         kbd.showEdgeCapsule = true
         kbd.show(animated: false)
         print("[ShengTabletUI] LoginWindow show(animated:false) -> visible=\(kbd.isVisible) status=\(bridge.lastStatusMessage ?? "-")")
@@ -374,4 +469,42 @@ MainActor.assumeIsolated {
     let delegate = ShengAppDelegate()
     app.delegate = delegate
     app.run()
+}
+
+
+/// The summon control shown inside the lock screen space.
+///
+/// Uses a zero-distance DragGesture for the same reason OPPO's lock-screen keys do:
+/// under Secure Event Input a click event is not delivered to this window, but a press
+/// gesture still fires.
+struct LockScreenSummonPanel: View {
+    let onSummon: () -> Void
+    // GestureState (not State) is what DragGesture.updating requires; this matches
+    // OPPO's OPDLockPinPadView.swift usage.
+    @GestureState private var isPressed = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color.white.opacity(isPressed ? 0.32 : 0.18))
+                .overlay(
+                    Text("显示键盘")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.white)
+                )
+                .frame(height: 48)
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .updating($isPressed) { _, pressed, _ in pressed = true }
+                )
+                .onChange(of: isPressed) { _, nowPressed in
+                    if nowPressed { onSummon() }
+                }
+
+            Text("按下即在密码框中输入")
+                .font(.system(size: 12))
+                .foregroundColor(.white.opacity(0.7))
+        }
+        .padding(.horizontal, 8)
+    }
 }

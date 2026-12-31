@@ -8,6 +8,20 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// Hosts windows in the native lock screen's window space.
+///
+/// The lock screen lives in its own window space, so a normal Aqua window cannot appear
+/// over it no matter how high its level is. This controller uses Apple's VoiceOver
+/// private API (AccessibilityVisuals' AXVMutableWindowSpace / AXVWindow) to host the
+/// keyboard panel in a space that is visible on the lock screen. Ported from the OPPO
+/// Pad Mini implementation, which is written for UniXNU and verified working there.
+@interface OPDLockScreenSpaceController : NSObject
+- (nullable instancetype)initWithUUID:(NSString *)uuid;
+- (nullable NSWindow *)makeWindowWithContentRect:(NSRect)rect;
+- (BOOL)opdAttachPanel:(NSWindow *)panel;
+- (void)opdDetachPanel:(NSWindow *)panel;
+@end
+
 /// Reported on the bridge for status display; values match what OPPO Keyboard expects
 /// (`mode == 1` means direct touch input is already flowing from NativeHidInput).
 @interface OPDTouchBridge : NSObject

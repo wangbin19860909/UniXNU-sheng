@@ -52,6 +52,14 @@ run('xcrun', 'clang++', '-arch', 'arm64', '-mmacosx-version-min=26.0', '-isysroo
     '-std=c++17', '-fobjc-arc', '-O2', '-Wall', '-Wextra',
     '-c', src / 'App/OPDTouchBridge.mm', '-o', bridge_o, env=env)
 
+# Lock-screen window space controller (OPPO Pad Mini port): hosts the keyboard panel in
+# the native lock screen's window space. Without it the keyboard cannot appear there at
+# all, because the lock screen is a separate window space, not a higher window level.
+lock_space_o = work / 'OPDLockScreenSpaceController.o'
+run('xcrun', 'clang++', '-arch', 'arm64', '-mmacosx-version-min=26.0', '-isysroot', sdk,
+    '-std=c++17', '-fobjc-arc', '-O2', '-Wall', '-Wextra',
+    '-c', src / 'App/OPDLockScreenSpaceController.mm', '-o', lock_space_o, env=env)
+
 # 2. Swift sources: OPPO Keyboard/ 8 files (in fixed order) + sheng shims/rotation/host.
 kbd_order = [
     'OPDInputSourceManager.swift',
@@ -76,6 +84,7 @@ for p in swift_files:
 swift_files += [
     src / 'App/ShengShim.swift',
     src / 'App/ShengRotationController.swift',
+    src / 'App/ShengLockScreenKeyboardHost.swift',
     src / 'App/main.swift',
 ]
 
@@ -83,7 +92,7 @@ swift_args = [
     'xcrun', 'swiftc', '-target', 'arm64-apple-macos26.0', '-sdk', sdk, '-O',
     *plugin_args,
     '-import-objc-header', src / 'App/OPDHidBridge.h',
-    *swift_files, bridge_o,
+    *swift_files, bridge_o, lock_space_o,
     '-Xlinker', '-lc++',
 ]
 for fw in ['AppKit', 'SwiftUI', 'Combine', 'QuartzCore', 'IOKit', 'CoreFoundation',
