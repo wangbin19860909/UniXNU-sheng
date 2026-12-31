@@ -176,6 +176,14 @@ ramdisk_max_bytes = 199229440
 ["adt"."product"."string"]
 "model" = "J120AP"
 "artwork-display-gamut" = "sRGB"
+# XNU derives machdep.cpu.brand_string from the device tree's product-soc-name, and
+# macOS shows it as the Chip line in About This Mac and System Information. Without it
+# the kernel reports the generic "ARM processor", which breaks software that validates
+# the CPU identity: the corporate VPN client (CorpLink) sends soc=ARM+processor and the
+# server rejects the connection (error 3015/10210002), and Mier's installer refuses the
+# arm64 package with an architecture error. Report an Apple Silicon brand so those
+# clients see a normal Mac. Set here rather than patched into the kernel image.
+"product-soc-name" = "Apple M2 Pro"
 
 
 ["adt"."product"."u32"]
