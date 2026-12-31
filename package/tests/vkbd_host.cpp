@@ -109,11 +109,16 @@ int main() {
     CHECK(dev->start(&provider));
     CHECK(native_vkbd_stats[0] == 1);              // device started
     { OSString *s = dev->newTransportString(); CHECK(s && s->text == "Virtual"); s->release(); }
-    { OSString *s = dev->newProductString(); CHECK(s && s->text == "OPD2515 Virtual Keyboard"); s->release(); }
+    { OSString *s = dev->newProductString(); CHECK(s && s->text == "Sheng Virtual Keyboard"); s->release(); }
     { OSNumber *n = dev->newVendorIDNumber(); CHECK(n && n->value == 0x27c6); n->release(); }
     { OSNumber *n = dev->newProductIDNumber(); CHECK(n && n->value == 0x9969); n->release(); }
     CHECK(dev->boolProperties["HIDDefaultBehavior"] == true);
-    CHECK(dev->boolProperties["Built-In"] == true);
+    // Built-In must stay unset: Apple's TopCase keyboard mapper rewrites the key layout
+    // for devices marked built-in, which would corrupt injected usages.
+    CHECK(dev->boolProperties.find("Built-In") == dev->boolProperties.end());
+    // PrimaryUsagePage/PrimaryUsage also stay unset (no Keyboard Setup Assistant).
+    CHECK(dev->numberProperties.find("PrimaryUsagePage") == dev->numberProperties.end());
+    CHECK(dev->numberProperties.find("PrimaryUsage") == dev->numberProperties.end());
     IOTimerEventSource *wd = dev->watchdogSource();
     CHECK(wd && wd->timeoutMs == vkbd::kWatchdogTimeoutMs);
 
@@ -221,6 +226,30 @@ int main() {
         CHECK(dev->getReport(buf, kIOHIDReportTypeInput, vkbd::kInjectReportId) == kIOReturnUnsupported);
         buf->release();
     }
+
+    // ---- 11-byte form: IOHIDDeviceSetReport may strip the leading report ID -----
+    // (Exactly what OPPO's Opd2515TouchHid.cpp handleKbdInjectSetReport accepts.)
+    reports.clear();
+    {
+        auto full = encodeKeyState(0x02, {0x04, 0x05});
+        std::vector<uint8_t> stripped(full.begin() + 1, full.end());   // drop the report ID
+        CHECK(stripped.size() == vkbd::kInjectReportLen - 1);
+        IOBufferMemoryDescriptor *buf =
+            IOBufferMemoryDescriptor::withBytes(stripped.data(), stripped.size(), kIODirectionNone);
+        CHECK(dev->setReport(buf, kIOHIDReportTypeFeature, 0) == kIOReturnSuccess);
+        buf->release();
+        CHECK(reports.size() == 1);
+        CHECK(reports[0][0] == 1 && reports[0][1] == 0x02 && reports[0][3] == 0x04 && reports[0][4] == 0x05);
+    }
+    // A length that is neither 12 nor 11 is still rejected.
+    {
+        std::vector<uint8_t> tooShort(5, 0);
+        IOBufferMemoryDescriptor *buf =
+            IOBufferMemoryDescriptor::withBytes(tooShort.data(), tooShort.size(), kIODirectionNone);
+        CHECK(dev->setReport(buf, kIOHIDReportTypeFeature, 0) == kIOReturnBadArgument);
+        buf->release();
+    }
+
 
     // ---- watchdog releases stuck keys --------------------------------------
     reports.clear();

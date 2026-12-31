@@ -251,6 +251,16 @@ fi
 RELEASE_ARGS=(release -D "$DEVICE" --os "$OS_ARG" --gpu-backend "$GPU_BACKEND")
 [ -n "$UEFI_ARG" ] && RELEASE_ARGS+=(--uefi "$UEFI_ARG")
 [ "$INIT_DATA" = 1 ] && RELEASE_ARGS+=(--init-data)
+# The on-screen keyboard's virtual keyboard HID device (ShengVkbdDevice.cpp) is
+# registered by HidInputProbe.cpp only when the boot-arg vkbd=1 is set. Ship that
+# argument in the image's kernel command line whenever the device source is present,
+# so a freshly built boot.img brings the virtual keyboard up without a manual
+# boot-args edit. Harmless when the driver is absent: the registration path is
+# weak_import and simply skips.
+if [ -f "$DEVICE/package/ShengVkbdDevice.cpp" ]; then
+  RELEASE_ARGS+=(--kernel-arg vkbd=1)
+  echo "on-screen keyboard: vkbd=1 added to the kernel command line"
+fi
 [ ${#EXTRA_ARGS[@]} -gt 0 ] && RELEASE_ARGS+=("${EXTRA_ARGS[@]}")
 
 if [ "$DRY_RUN" = 1 ]; then

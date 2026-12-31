@@ -22,13 +22,23 @@
 // Registered from HidInputProbe.cpp with the same preModLoad/postModLoad
 // factory pattern as NativeHidInput (sheng_vkbd_static_init + sheng_vkbd_allocate).
 
+// Kernel headers: every type this file names must be included directly. The host
+// test harness mocks them all through one header, so a missing include there would
+// only surface in the real kernel build.
 #include <IOKit/hid/IOHIDDevice.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOCommandGate.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOKitKeys.h>
+#include <IOKit/IORegistryEntry.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <libkern/c++/OSObject.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
+#include <libkern/c++/OSIterator.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -163,12 +173,16 @@ class ShengVkbdDevice : public IOHIDDevice {
     OSDeclareDefaultStructors(ShengVkbdDevice)
 
     IOWorkLoop         *inputLoop    = nullptr;
+    IOCommandGate      *gate         = nullptr;
+    bool                gateAdded    = false;
     IOTimerEventSource *watchdog     = nullptr;
     uint8_t             heldMods     = 0;                  // modifier bitmask
     uint8_t             heldKeys[vkbd::kMaxKeys] = {};    // 6KRO usages, packed
     uint8_t             heldConsumer = 0;                  // report 2 bits
 
     // Submit a keyboard input report (report ID 1) to the HID event system.
+    // Only ever called from the work loop context (gate->runAction or the timer):
+    // handleReport must run there, and heldMods/heldKeys are shared with the watchdog.
     IOReturn submitKeyboardReport() {
         if (!hasEventDriverCached()) return kIOReturnNotReady;
         unsigned char report[9];
@@ -240,22 +254,35 @@ class ShengVkbdDevice : public IOHIDDevice {
         return found;
     }
 
-    // Apply one injected control report. Called from setReport (userland context).
+    // Apply one injected control report. Runs in the work loop context: setReport hops
+    // here through the command gate, so held-key state and handleReport are serialised
+    // with the watchdog timer.
     IOReturn applyInjectReport(const uint8_t *in, IOByteCount length) {
-        if (length != vkbd::kInjectReportLen) {
+        // IOHIDDeviceSetReport may deliver the report body without the leading report ID
+        // byte (the ID is passed separately in its own parameter), so both lengths are
+        // legal — exactly as OPPO's Opd2515TouchHid.cpp handleKbdInjectSetReport does:
+        //   12 bytes: [id=7, ver|op, payload(9), csum]
+        //   11 bytes: [ver|op, payload(9), csum]  -> the report ID was stripped, re-add it
+        uint8_t pkt[vkbd::kInjectReportLen] = {};
+        if (length >= sizeof(pkt)) {
+            memcpy(pkt, in, sizeof(pkt));
+        } else if (length == sizeof(pkt) - 1) {
+            pkt[0] = vkbd::kInjectReportId;
+            memcpy(pkt + 1, in, sizeof(pkt) - 1);
+        } else {
             native_vkbd_stats[4] = native_vkbd_stats[4] + 1;   // bad length
             return kIOReturnBadArgument;
         }
-        if (in[0] != vkbd::kInjectReportId) {
+        if (pkt[0] != vkbd::kInjectReportId) {
             native_vkbd_stats[4] = native_vkbd_stats[4] + 1;
             return kIOReturnBadArgument;
         }
-        if (vkbd::checksum(in) != in[vkbd::kInjectReportLen - 1]) {
+        if (vkbd::checksum(pkt) != pkt[vkbd::kInjectReportLen - 1]) {
             native_vkbd_stats[3] = native_vkbd_stats[3] + 1;   // checksum failure
             return kIOReturnBadArgument;
         }
-        const uint8_t ver = static_cast<uint8_t>((in[1] >> 4) & 0x0f);
-        const uint8_t op  = static_cast<uint8_t>(in[1] & 0x0f);
+        const uint8_t ver = static_cast<uint8_t>((pkt[1] >> 4) & 0x0f);
+        const uint8_t op  = static_cast<uint8_t>(pkt[1] & 0x0f);
         if (ver != vkbd::kInjectVersion) {
             native_vkbd_stats[4] = native_vkbd_stats[4] + 1;
             return kIOReturnBadArgument;
@@ -266,14 +293,14 @@ class ShengVkbdDevice : public IOHIDDevice {
         case vkbd::kOpSetKeyState: {
             // Reject illegal HID error codes (0x01..0x03) if present.
             for (unsigned i = 0; i < vkbd::kMaxKeys; ++i) {
-                const uint8_t u = in[3 + i];
+                const uint8_t u = pkt[3 + i];
                 if (u != 0 && !vkbd::isValidKeyUsage(u)) {
                     native_vkbd_stats[4] = native_vkbd_stats[4] + 1;
                     return kIOReturnBadArgument;
                 }
             }
-            heldMods = in[2];
-            vkbd::normalizeKeyArray(in + 3, vkbd::kMaxKeys, heldKeys);
+            heldMods = pkt[2];
+            vkbd::normalizeKeyArray(pkt + 3, vkbd::kMaxKeys, heldKeys);
             IOReturn r = submitKeyboardReport();
             native_vkbd_stats[7] = r;
             if (r == kIOReturnSuccess) native_vkbd_stats[2] = native_vkbd_stats[2] + 1;
@@ -282,7 +309,7 @@ class ShengVkbdDevice : public IOHIDDevice {
         }
         case vkbd::kOpConsumerTap: {
             const uint16_t cu = static_cast<uint16_t>(
-                static_cast<uint32_t>(in[9]) | (static_cast<uint32_t>(in[10]) << 8));
+                static_cast<uint32_t>(pkt[9]) | (static_cast<uint32_t>(pkt[10]) << 8));
             if (cu == 0 || cu > vkbd::kMaxConsumerUsage) {
                 native_vkbd_stats[4] = native_vkbd_stats[4] + 1;
                 return kIOReturnBadArgument;
@@ -349,7 +376,11 @@ public:
     // userland keyboard bridge (OPDHidBridge.mm, BSD-2-Clause-Patent) attaches to this
     // device unchanged: it matches VendorID 0x27c6 / ProductID 0x9969 and writes
     // Feature Report ID 7 with the Opd2515KbdProto.h inject protocol.
-    OSString *newProductString()  const override { return OSString::withCString("OPD2515 Virtual Keyboard"); }
+    // The product string names this device honestly. The VID/PID below are deliberately
+    // the OPPO Pad Mini control device's (0x27c6:0x9969) because that is the identity the
+    // shared OPD2515 userland keyboard bridge matches on; renaming the product does not
+    // affect that matching, which is by VID/PID only.
+    OSString *newProductString()  const override { return OSString::withCString("Sheng Virtual Keyboard"); }
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x27c6ULL, 32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0x9969ULL, 32); }
 
@@ -373,25 +404,67 @@ public:
         return report->writeBytes(0, bytes, sizeof(bytes)) == sizeof(bytes) ? kIOReturnSuccess : kIOReturnNoSpace;
     }
 
+    // Work-loop action wrapper: applies one inject packet in the work loop context.
+    // `bytes` points at a caller-owned copy that outlives the action (runAction is synchronous).
+    static IOReturn injectAction(OSObject *owner, void *bytes, void *length, void *, void *) {
+        ShengVkbdDevice *self = OSDynamicCast(ShengVkbdDevice, owner);
+        if (!self) return kIOReturnSuccess;
+        return self->applyInjectReport(static_cast<const uint8_t *>(bytes),
+                                       static_cast<IOByteCount>(reinterpret_cast<uintptr_t>(length)));
+    }
+
     // Feature report write: userland injects key reports here.
+    // IOHIDDeviceSetReport calls this from an arbitrary thread, while the held-key state
+    // and handleReport belong to the work loop. Copy the packet and hop onto the work loop
+    // through the command gate (the same pattern KeyboardCover.cpp uses).
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits) override {
         if (!report || type != kIOHIDReportTypeFeature) return kIOReturnUnsupported;
         uint8_t bytes[vkbd::kInjectReportLen] = {};
         const IOByteCount length = report->readBytes(0, bytes, sizeof(bytes));
         native_vkbd_stats[1] = native_vkbd_stats[1] + 1;   // inject reports received
-        return applyInjectReport(bytes, length);
+        if (!gate) return kIOReturnNotReady;
+        return gate->runAction(&ShengVkbdDevice::injectAction, bytes,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(length)));
     }
 
     bool start(IOService *provider) override {
         inputLoop = IOWorkLoop::workLoop();
         if (!inputLoop) return false;
-        if (!setProperty("HIDDefaultBehavior", true)) return false;
-        if (!setProperty("Built-In", true)) return false;
-        if (!IOHIDDevice::start(provider)) return false;
+        gate = IOCommandGate::commandGate(this);
+        if (!gate || inputLoop->addEventSource(gate) != kIOReturnSuccess) {
+            OSSafeReleaseNULL(gate);
+            return false;
+        }
+        gateAdded = true;
+        // The generic HID event personality, as for any keyboard. Built-In is deliberately
+        // left unset: Apple's TopCase keyboard mapper rewrites key layouts for devices
+        // marked built-in, which would corrupt the usages injected by the on-screen
+        // keyboard. (Same reasoning as KeyboardCover.cpp's ShengKeyboardCover, and as
+        // NativeHidInput.cpp's keyboard device, which only sets Built-In for touch.)
+        // The generic HID event personality, as for any keyboard. This is exactly what
+        // the working keyboard devices on this system set (NativeHidInput.cpp's keyboard
+        // and KeyboardCover.cpp's ShengKeyboardCover): HIDDefaultBehavior only.
+        //
+        // Two deliberate omissions, both following those same devices:
+        //   * Built-In stays unset — Apple's TopCase keyboard mapper rewrites key layouts
+        //     for devices marked built-in, which would corrupt the injected usages.
+        //   * PrimaryUsagePage/PrimaryUsage stay unset — the report descriptor already
+        //     declares the Keyboard collection, and forcing those properties makes macOS
+        //     treat the device as a newly attached keyboard (Keyboard Setup Assistant).
+        if (!setProperty("HIDDefaultBehavior", true)) {
+            stop(provider);
+            return false;
+        }
+        // Transport is reported through newTransportString() ("Virtual").
+        if (!IOHIDDevice::start(provider)) {
+            stop(provider);
+            return false;
+        }
         watchdog = IOTimerEventSource::timerEventSource(this, watchdogTick);
         if (!watchdog || inputLoop->addEventSource(watchdog) != kIOReturnSuccess) {
             OSSafeReleaseNULL(watchdog);
             IOHIDDevice::stop(provider);
+            stop(provider);
             return false;
         }
         watchdog->setTimeoutMS(vkbd::kWatchdogTimeoutMs);
@@ -405,10 +478,15 @@ public:
             inputLoop->removeEventSource(watchdog);
             OSSafeReleaseNULL(watchdog);
         }
+        if (gateAdded) {
+            inputLoop->removeEventSource(gate);
+            gateAdded = false;
+        }
         IOHIDDevice::stop(provider);
     }
 
     void free() override {
+        OSSafeReleaseNULL(gate);
         OSSafeReleaseNULL(inputLoop);
         IOHIDDevice::free();
     }

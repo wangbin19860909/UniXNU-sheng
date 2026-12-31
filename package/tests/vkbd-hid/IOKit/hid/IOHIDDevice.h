@@ -26,6 +26,9 @@ public:
     void stop(IOService *) override {}
     std::map<std::string, bool> boolProperties;
     bool setProperty(const char *key, bool value) {boolProperties[key] = value; return true;}
+    std::map<std::string, uint64_t> numberProperties;
+    bool setProperty(const char *key, unsigned long long value, unsigned bits) {(void)bits; numberProperties[key] = value; return true;}
+    bool setProperty(const char *key, const char *value) {boolProperties[key] = (value != nullptr); return true;}
     std::map<std::string, std::vector<uint8_t>> dataProperties;
     bool setProperty(const char *key, const void *bytes, unsigned length) {
         dataProperties[key].assign(static_cast<const uint8_t *>(bytes), static_cast<const uint8_t *>(bytes) + length); return true;
