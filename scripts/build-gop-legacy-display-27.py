@@ -206,6 +206,36 @@ for i in range(BASE, len(slots)):
 header += f'}};\nstatic_assert(sizeof(IOMobileFramebufferLegacy)=={abi["instance_size"]},"Actual original instance extent");\n'
 (OUT / 'OriginalLegacyFramebufferABI.h').write_text(header)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeLegacyDisplay'], text=True), end='')
+if MACOS:
+    # Route B1 Phase R0: advertise truthful (zero hardware transform) capabilities to macOS
+    # WindowServer so it performs 100% GPU rotation and submits native-resolution full-frame swaps.
+    # Patch only the build-local copy; the shared UniXNU checkout is never modified.
+    r0_text = (ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp').read_text()
+    # Upstream GopFramebuffer mainline already sets FullFrameRequired in publishOneLayer and
+    # IOMFBSupportsRotation/SupportsRotation=false and IOMFBDisableFlip in the timing chain.
+    # macOS runs with dpu-layers=1 so publishOneLayer is active; here we only pin scale limits to 1.
+    r0_edits = [
+        (
+            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(2);',
+            '*source=OSDictionary::withCapacity(5),*scaling=OSDictionary::withCapacity(4);',
+        ),
+        (
+            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;',
+            'if(!putNumber(scaling,"RGBLayer_MinScaleFraction",1) || !putNumber(scaling,"RGBLayer_MaxScale",1) || !putNumber(scaling,"YUVLayer_MinScaleFraction",1) || !putNumber(scaling,"YUVLayer_MaxScale",1))break;',
+        ),
+    ]
+    for old_s, new_s in r0_edits:
+        require(r0_text.count(old_s) == 1, f'R0 replacement anchor unique: {old_s[:60]}')
+        r0_text = r0_text.replace(old_s, new_s)
+    r0_dir = OUT / 'r0'
+    r0_dir.mkdir(exist_ok=True)
+    r0_cpp = r0_dir / 'NativeLegacyDisplay.cpp'
+    r0_cpp.write_text(r0_text)
+    r0_cmd = json.loads((OUT / 'compile-command.json').read_text())
+    r0_cmd = [str(r0_cpp) if a.endswith('NativeLegacyDisplay.cpp') else a for a in r0_cmd]
+    r0_cmd += ['-I', str(ROOT / 'drivers/GopFramebuffer')]
+    run(r0_cmd, cwd=json.loads((ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))['directory'])
+    print('R0 display: NativeLegacyDisplay.o rebuilt with GPU-only rotation/full-frame capabilities')
 
 
 
@@ -499,22 +529,21 @@ while i < len(hid_command):
         keyboard_command.append(value)
     i += 1
 run(keyboard_command, cwd=r['directory'])
-# The virtual keyboard HID device (ShengVkbdDevice.cpp): the same public IOHIDFamily headers and the same
-# compilation command, so its IOHIDDevice virtuals sign with the original discriminators too. Registered from
-# HidInputProbe.cpp when the boot-arg vkbd=1 is set; macOS builds only (the registration in HidInputProbe.cpp
-# is inside #if XNU_TARGET_OS_OSX, and each OS fileset has its own IOHIDDevice ABI, so compiling this for
-# iPadOS would only add a vtable that has to match a different hid-device-<BUILD>.json).
-HAS_VKBD = MACOS and (ROOT / 'kits/sheng/ShengVkbdDevice.cpp').is_file()
+# Route B1 kernel virtual keyboard (ShengVkbdDevice), compiled with the pinned IOHIDFamily command.
+# Two HID devices: a pure keyboard (0x0627:0x0001) and a pure vendor control device (0x27c6:0x9969).
 VKBD_DIR = OUT / 'vkbd'
+VKBD_OBJ = VKBD_DIR / 'ShengVkbdDevice.o'
+HAS_VKBD = MACOS and (ROOT / 'kits/sheng/ShengVkbdDevice.cpp').is_file()
 if HAS_VKBD:
     VKBD_DIR.mkdir(exist_ok=True)
     vkbd_command, i = [], 0
+    vkbd_source = str(ROOT / 'kits/sheng/ShengVkbdDevice.cpp')
     while i < len(hid_command):
         value = hid_command[i]
         if value == hid_source:
-            vkbd_command.append(str(ROOT / 'kits/sheng/ShengVkbdDevice.cpp'))
+            vkbd_command.append(vkbd_source)
         elif value in ('-o', '-MF'):
-            vkbd_command += [value, str(VKBD_DIR / ('ShengVkbdDevice.o' if value == '-o' else 'ShengVkbdDevice.d'))]
+            vkbd_command += [value, str(VKBD_OBJ if value == '-o' else VKBD_DIR / 'ShengVkbdDevice.d')]
             i += 1
         elif value != '-DNATIVE_HID_SOURCE_API=1':
             vkbd_command.append(value)
@@ -526,7 +555,7 @@ for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
 hid_vtables = []
 slot_of = {}
-for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o') + ((VKBD_DIR / 'ShengVkbdDevice.o',) if HAS_VKBD else ()):
+for hid_object in ((SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', VKBD_OBJ) if HAS_VKBD else (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o')):
     hid_raw = hid_object.read_bytes()
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -574,12 +603,12 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
 keyboard_late = KEYBOARD_DIR / 'KeyboardCover.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp',
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
-# ShengVkbdDevice registers its class from HidInputProbe.cpp after IOHIDFamily loads (vkbd=1 boot-arg).
+# ShengVkbdDevice registers its class from HidInputProbe.cpp after IOHIDFamily loads (vkbd boot-arg).
 vkbd_late = None
 if HAS_VKBD:
     vkbd_late = VKBD_DIR / 'ShengVkbdDevice.late.o'
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengVkbdDevice.cpp',
-         VKBD_DIR / 'ShengVkbdDevice.o', vkbd_late])
+         VKBD_OBJ, vkbd_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
 input_objects = [hid_late, keyboard_late, *([vkbd_late] if vkbd_late else []), OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
