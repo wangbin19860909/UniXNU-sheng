@@ -21,6 +21,8 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
+extern "C" void sheng_vkbd_static_init(void) __asm__("__GLOBAL__sub_I_ShengVkbdDevice.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_vkbd_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_als_hid_static_init(void) __asm__("__GLOBAL__sub_I_ShengAlsHidService.cpp") __attribute__((weak_import));
 extern "C" IOService *sheng_als_hid_allocate(void) __attribute__((weak_import));
@@ -297,6 +299,26 @@ void native_hid_input_probe(void) {
             }
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+        unsigned vkbdMode = 0;
+        if (resource && native_hid_class_sizes[4] == 208 &&
+            &sheng_vkbd_static_init && &sheng_vkbd_allocate &&
+            PE_parse_boot_argn("vkbd", &vkbdMode, sizeof(vkbdMode)) && vkbdMode != 0) {
+            // Virtual keyboard for the on-screen keyboard (ShengTabletUI): a 6KRO keyboard +
+            // consumer HID device with a vendor control channel (Feature Report ID 7) through
+            // which userland injects key reports. Gated by boot-arg vkbd=1.
+            void *vkbdHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+            if (vkbdHandle) {
+                sheng_vkbd_static_init();
+                if (OSMetaClass::postModLoad(vkbdHandle) == 0) {
+                    IOService *vkbd = sheng_vkbd_allocate();
+                    const bool vkbdAttached = vkbd && vkbd->metaCast("IOHIDDevice") && vkbd->init() && vkbd->attach(resource);
+                    if (!vkbdAttached || !vkbd->start(resource)) {
+                        if (vkbdAttached) vkbd->detach(resource);
+                        OSSafeReleaseNULL(vkbd);
+                    }
+                }
+            }
+        }
         unsigned alsMode = 0;
         if (resource && native_hid_class_sizes[2] == 200 &&
             &sheng_als_hid_static_init && &sheng_als_hid_allocate &&

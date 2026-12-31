@@ -125,6 +125,7 @@ public:
         return true;
     }
 };
+#ifndef MOCKHID_NO_IOHIDDEVICE
 class IOHIDDevice : public IOService {
 public:
     virtual IOWorkLoop *getWorkLoop() const {return nullptr;}
@@ -153,3 +154,4 @@ public:
         reports.push_back(before); descriptors.push_back(report); reportSenders.push_back(this); return kIOReturnSuccess;
     }
 };
+#endif
