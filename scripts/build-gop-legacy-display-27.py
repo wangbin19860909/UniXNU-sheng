@@ -501,28 +501,32 @@ while i < len(hid_command):
 run(keyboard_command, cwd=r['directory'])
 # The virtual keyboard HID device (ShengVkbdDevice.cpp): the same public IOHIDFamily headers and the same
 # compilation command, so its IOHIDDevice virtuals sign with the original discriminators too. Registered from
-# HidInputProbe.cpp when the boot-arg vkbd=1 is set; macOS builds only.
+# HidInputProbe.cpp when the boot-arg vkbd=1 is set; macOS builds only (the registration in HidInputProbe.cpp
+# is inside #if XNU_TARGET_OS_OSX, and each OS fileset has its own IOHIDDevice ABI, so compiling this for
+# iPadOS would only add a vtable that has to match a different hid-device-<BUILD>.json).
+HAS_VKBD = MACOS and (ROOT / 'kits/sheng/ShengVkbdDevice.cpp').is_file()
 VKBD_DIR = OUT / 'vkbd'
-VKBD_DIR.mkdir(exist_ok=True)
-vkbd_command, i = [], 0
-while i < len(hid_command):
-    value = hid_command[i]
-    if value == hid_source:
-        vkbd_command.append(str(ROOT / 'kits/sheng/ShengVkbdDevice.cpp'))
-    elif value in ('-o', '-MF'):
-        vkbd_command += [value, str(VKBD_DIR / ('ShengVkbdDevice.o' if value == '-o' else 'ShengVkbdDevice.d'))]
+if HAS_VKBD:
+    VKBD_DIR.mkdir(exist_ok=True)
+    vkbd_command, i = [], 0
+    while i < len(hid_command):
+        value = hid_command[i]
+        if value == hid_source:
+            vkbd_command.append(str(ROOT / 'kits/sheng/ShengVkbdDevice.cpp'))
+        elif value in ('-o', '-MF'):
+            vkbd_command += [value, str(VKBD_DIR / ('ShengVkbdDevice.o' if value == '-o' else 'ShengVkbdDevice.d'))]
+            i += 1
+        elif value != '-DNATIVE_HID_SOURCE_API=1':
+            vkbd_command.append(value)
         i += 1
-    elif value != '-DNATIVE_HID_SOURCE_API=1':
-        vkbd_command.append(value)
-    i += 1
-run(vkbd_command, cwd=r['directory'])
+    run(vkbd_command, cwd=r['directory'])
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 by_diversity = {}
 for i, (_, d) in enumerate(hid_slots):
     by_diversity.setdefault(d, []).append(i)
 hid_vtables = []
 slot_of = {}
-for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o', VKBD_DIR / 'ShengVkbdDevice.o'):
+for hid_object in (SRC / 'NativeHidInput.o', KEYBOARD_DIR / 'KeyboardCover.o') + ((VKBD_DIR / 'ShengVkbdDevice.o',) if HAS_VKBD else ()):
     hid_raw = hid_object.read_bytes()
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
@@ -571,12 +575,14 @@ keyboard_late = KEYBOARD_DIR / 'KeyboardCover.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_KeyboardCover.cpp',
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
 # ShengVkbdDevice registers its class from HidInputProbe.cpp after IOHIDFamily loads (vkbd=1 boot-arg).
-vkbd_late = VKBD_DIR / 'ShengVkbdDevice.late.o'
-run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengVkbdDevice.cpp',
-     VKBD_DIR / 'ShengVkbdDevice.o', vkbd_late])
+vkbd_late = None
+if HAS_VKBD:
+    vkbd_late = VKBD_DIR / 'ShengVkbdDevice.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengVkbdDevice.cpp',
+         VKBD_DIR / 'ShengVkbdDevice.o', vkbd_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, vkbd_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
+input_objects = [hid_late, keyboard_late, *([vkbd_late] if vkbd_late else []), OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
     [SRC / 'TouchProbe.o', SRC / 'ButtonProbe.o', SRC / 'GeniSpi.o', touch_object,
      SRC / 'NvtTouchCore.o', SRC / 'NvtFirmware.o']
 print(f'HID: {len(hid_bindings)} original IOHIDDevice bindings, vtables {hid_vtables} match the original diversities')
