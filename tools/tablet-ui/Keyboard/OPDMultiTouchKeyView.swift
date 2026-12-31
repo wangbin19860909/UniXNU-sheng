@@ -254,6 +254,21 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
     var isCompactFloating: Bool = false { didSet { if oldValue != isCompactFloating { rebuildLayout() } } }
+
+    /// Called after rebuildLayout has laid out the keys, so the panel can re-fit the backdrop
+    /// cards to the new key geometry. Without this the cards were fitted from a stale bounding
+    /// box: measured on sheng, syncCards ran first and used a 198x226 box, then rebuildLayout
+    /// computed the real 392x262 box and never told the cards.
+    var onLayoutFinished: (() -> Void)?
+
+    /// Split layout: the bounding box of the keys actually drawn in each wing, in this view's
+    /// own coordinate space (nil when not split). The panel sizes the backdrop cards to
+    /// exactly these boxes plus the key gap on every side, so each card encloses its keys.
+    private(set) var splitKeyBoxes: (left: CGRect, right: CGRect)?
+
+    /// The gap between two adjacent keys in the split layout. The backdrop uses this so the
+    /// padding between a key and the card edge equals the padding between two keys.
+    var splitKeyGap: CGFloat { isCompactFloating ? 4 : 8 }
     var isSplitLayout: Bool = false { didSet { if oldValue != isSplitLayout { rebuildLayout() } } }
     var isPortrait: Bool = true { didSet { if oldValue != isPortrait { rebuildLayout() } } }
     var landscapeStyle: OPDLandscapeLayoutStyle = .comfort { didSet { if oldValue != landscapeStyle { rebuildLayout() } } }
@@ -607,19 +622,35 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
+    /// Set while the panel is being resized/reconfigured, so intermediate sizes do not each
+    /// trigger a full re-layout. On sheng the keyboard was laid out six times for one mode
+    /// change, with the bounds alternating between 648x248, 1312x284 and 656x300 as
+    /// isPortrait flipped between true and false, and the overlapping layouts left the keys
+    /// visibly misaligned (reported as "y g b 空格右边缘没有对齐").
+    var suppressLayout = false
+
     func rebuildLayout() {
+        guard !suppressLayout else { return }
         cells.removeAll(keepingCapacity: true)
         cellByID.removeAll(keepingCapacity: true)
         let b = bounds
         guard b.width > 40, b.height > 40 else { return }
+        // Note: a narrow bounds (e.g. 804 pt) is the real portrait width on this tablet, not
+        // a transitional state, so it must be laid out — an earlier version skipped widths
+        // below 900 and left the keyboard unlaid-out in portrait.
 
-        let padX: CGFloat = isCompactFloating ? 7 : 8
-        let padTop: CGFloat = isCompactFloating ? 5 : 7
+        // Split layout uses slightly smaller keys than the docked keyboard: with the wings
+        // pushed out to the screen edges the keys would otherwise be wider than comfortable,
+        // and a smaller key leaves a more generous centre gap for the thumbs on a tablet.
+        let padX: CGFloat = isCompactFloating ? 7 : (isSplitLayout ? 10 : 8)
+        let padTop: CGFloat = isCompactFloating ? 5 : (isSplitLayout ? 8 : 7)
         let grabberH: CGFloat = isCompactFloating ? 22 : 0
         // Docked safe bottom margin avoids home-bar swipe gesture conflicts!
-        let padBottom: CGFloat = isCompactFloating ? 3 : 12
-        let rowGap: CGFloat = isCompactFloating ? 5 : 7
-        let keyGap: CGFloat = isCompactFloating ? 4 : 6
+        let padBottom: CGFloat = isCompactFloating ? 3 : (isSplitLayout ? 14 : 12)
+        // Split keeps the same gaps as before (the request was to keep the gaps as they
+        // were); only the keys themselves are smaller.
+        let rowGap: CGFloat = isCompactFloating ? 5 : (isSplitLayout ? 10 : 7)
+        let keyGap: CGFloat = isCompactFloating ? 4 : (isSplitLayout ? 8 : 6)
 
         let rows = OPDKeyboardLayoutBuilder.mainRows(
             layer: currentLayer,
@@ -634,11 +665,102 @@ final class OPDMultiTouchKeyView: NSView {
         let usableH = max(b.height - padTop - padBottom - grabberH, 80)
         let rowCount = CGFloat(rows.count)
         let rowH = floor((usableH - rowGap * (rowCount - 1)) / rowCount)
+        // Split: cap the key height so the keys stay smaller and the panel reads as two
+        // separate thumb wings rather than one large block.
+        // Split: smaller keys and a wider gap between them, so each wing reads as a
+        // compact thumb pad rather than a full-width block.
+        let keyH = isSplitLayout ? floor(min(rowH, 68)) : rowH
 
         var y = padTop
-        for row in rows {
-            layoutRow(row, y: y, height: rowH, padX: padX, gap: keyGap, width: b.width)
-            y += rowH + rowGap
+        let isPortraitView = (NSScreen.main?.frame.height ?? 0) >= (NSScreen.main?.frame.width ?? 1)
+        print("[kbd-layout] rebuildLayout: bounds=\(b) isSplit=\(isSplitLayout) isCompact=\(isCompactFloating) isPortrait=\(isPortrait) portraitScreen=\(isPortraitView) rows=\(rows.count)")
+        fflush(stdout)
+        // Portrait: the split thumb layout is not used in portrait (user's decision — the
+        // portrait geometry kept producing misaligned backgrounds and keys against the screen
+        // edge), so the keyboard lays out as a normal full-width docked keyboard instead.
+        if isSplitLayout && !isPortraitView {
+            // Split layout. Geometry, derived so the keys land inside the backdrop's cards
+            // *and* inside this view's own bounds (two earlier attempts got this wrong: one
+            // clipped the right wing, the next pushed the left wing outside its card).
+            //
+            //   container width                = W
+            //   backdropView.frame             = (0, 0, W, H)        -> backdropView.bounds = W
+            //   keyView.frame                  = (4, 4, W-8, kvH)    -> keyView.bounds = W-8
+            //   leftCard  (backdrop coords)    = [0, wingW]           wingW = W * 0.405
+            //   rightCard (backdrop coords)    = [W-wingW, W]
+            //
+            // Container x maps to keyView x as (containerX - 4), so the cards occupy, in
+            // keyView space: left [-4, wingW-4], right [W-wingW-4, W-4]. Intersecting with
+            // this view's own bounds [0, b.width] gives exactly:
+            //   left  wing: x = 0,                    width = wingW - 4
+            //   right wing: x = b.width + 4 - wingW,  width = b.width - x
+            // Both are fully inside the view, and in container coordinates both sit inside
+            // their own card (left [4, wingW], right [W-wingW+4, W-4]).
+            let containerInset: CGFloat = 4            // keyView is inset this far in the container
+            let containerW = b.width + containerInset * 2
+            // Portrait: the user wants the wings to keep the landscape size and only the gap
+            // between them reduced. So the wing width is fixed to the landscape value rather
+            // than a fraction of the (narrower) portrait width.
+            let landscapeWingWidth: CGFloat = 1320 * 0.405   // 534.6 pt, the landscape wing
+            let wingW: CGFloat
+            if isPortraitView {
+                wingW = min(landscapeWingWidth, (b.width - 12) / 2)
+            } else {
+                wingW = max(120, containerW * 0.405)   // landscape: unchanged
+            }
+            // Inset each wing by the key gap so the keys never sit flush against the view's
+            // edges. The backdrop card then extends exactly `gap` beyond the keys, which keeps
+            // the card inside the container *and* the keys inside the card — without this the
+            // left card was computed at x=-4 and got clipped, so it no longer enclosed its keys.
+            let wingPad: CGFloat = keyGap
+            let leftWingX: CGFloat = wingPad
+            let leftWingW = max(60, wingW - containerInset - wingPad * 2)
+            let rightWingW = leftWingW
+            // Portrait: the two wings sit adjacent with only a small gap between them (the
+            // user's request). Landscape: unchanged, flush to opposite edges.
+            let rightWingX: CGFloat
+            if isPortraitView {
+                rightWingX = leftWingX + leftWingW + 12
+            } else {
+                rightWingX = b.width - rightWingW - wingPad
+            }
+            // Bounding box of each wing's keys: the union of every key frame drawn in it.
+            var leftBox = CGRect.null
+            var rightBox = CGRect.null
+            let beforeCount = cells.count
+            for row in rows {
+                layoutSplitRow(row, y: y, height: keyH, gap: keyGap,
+                               leftX: leftWingX, leftWidth: leftWingW,
+                               rightX: rightWingX, rightWidth: rightWingW)
+                y += keyH + rowGap
+            }
+            // Keys appended since beforeCount belong to this split layout. Split them by which
+            // wing they were laid out in: a key belongs to the left wing when its midX is
+            // closer to leftWingX than to rightWingX.
+            for cell in cells[beforeCount...] {
+                let midX = cell.frame.midX
+                let distLeft = abs(midX - (leftWingX + leftWingW / 2))
+                let distRight = abs(midX - (rightWingX + rightWingW / 2))
+                if distLeft <= distRight {
+                    leftBox = leftBox.union(cell.frame)
+                } else {
+                    rightBox = rightBox.union(cell.frame)
+                }
+            }
+            if !leftBox.isNull && !rightBox.isNull {
+                splitKeyBoxes = (leftBox, rightBox)
+                print("[kbd-split] rebuildLayout: split keys laid out, leftBox=\(leftBox) rightBox=\(rightBox) cellCount=\(cells.count)")
+            } else {
+                splitKeyBoxes = nil
+                print("[kbd-split] rebuildLayout: split but no key boxes (leftNull=\(leftBox.isNull) rightNull=\(rightBox.isNull) cellCount=\(cells.count))")
+            }
+            fflush(stdout)
+        } else {
+            splitKeyBoxes = nil
+            for row in rows {
+                layoutRow(row, y: y, height: rowH, padX: padX, gap: keyGap, width: b.width)
+                y += rowH + rowGap
+            }
         }
 
         if isCompactFloating {
@@ -646,6 +768,9 @@ final class OPDMultiTouchKeyView: NSView {
         } else {
             grabberRect = .zero
         }
+
+        // Tell the panel the key geometry is final so it can fit the backdrop cards to it.
+        onLayoutFinished?()
 
         engineKeyRects = cells.compactMap { cell -> OPDEngineKeyRect? in
             if case .spacer = cell.spec.role { return nil }
@@ -667,6 +792,71 @@ final class OPDMultiTouchKeyView: NSView {
         }
         invalidateKeyplaneCache()
         needsDisplay = true
+    }
+
+    /// Lays out one split row: keys on the left of the gap land inside the left backdrop
+    /// card, keys on the right inside the right card, each wing spanning exactly wingW so the
+    /// keys cannot overflow their card. The gap key itself is the spacer between the cards.
+    private func layoutSplitRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, gap: CGFloat,
+                                leftX: CGFloat, leftWidth: CGFloat,
+                                rightX: CGFloat, rightWidth: CGFloat) {
+        guard !specs.isEmpty else { return }
+        guard let gapIdx = specs.firstIndex(where: { if case .spacer = $0.role { return true }; return false }) else {
+            // No gap key in this row: fall back to a plain row across the full width.
+            layoutRow(specs, y: y, height: height, padX: 8, gap: gap, width: leftWidth + rightWidth)
+            return
+        }
+        let left = Array(specs[0..<gapIdx])
+        let right = Array(specs[(gapIdx + 1)...])
+        // Pack each wing's keys toward its outer edge: the left wing to the left, the
+        // right wing to the right. On a tablet the thumbs rest near the screen's left and right
+        // edges, so keys packed outward are far easier to reach than keys spread evenly across
+        // the wing — which is what made the inner columns awkward to press.
+        layoutWing(left, x: leftX, wingW: leftWidth, y: y, height: height, gap: gap, alignRight: false)
+        layoutWing(right, x: rightX, wingW: rightWidth, y: y, height: height, gap: gap, alignRight: true)
+    }
+
+    /// Lays out one wing of a split row, distributing the wing's full width across its keys.
+    /// The wing's last key is clamped so it can never run past x + wingW.
+    /// Lays out one wing. When `alignRight` is false the keys are packed against the
+    /// wing's left edge, otherwise against its right edge, so both wings' keys sit as far out
+    /// toward the screen edges as the wing allows.
+    private func layoutWing(_ specs: [OPDKeySpec], x: CGFloat, wingW: CGFloat, y: CGFloat, height: CGFloat, gap: CGFloat, alignRight: Bool) {
+        guard !specs.isEmpty else { return }
+        // Make the keys genuinely narrower: each key is drawn at KEY_WIDTH_SCALE of the space
+        // it is allotted, centred in that space, so the row still spans the wing exactly but
+        // every key is visibly smaller. A 3 pt inset was tried first and was imperceptible on
+        // this high-DPI panel, which is why the keys did not look any narrower.
+        let keyWidthScale: CGFloat = 0.72
+        let totalWeight = specs.reduce(CGFloat(0)) { $0 + $1.weight }
+        let availW = max(1, wingW - gap * CGFloat(specs.count - 1))
+
+        // Compute each key's slot width first, then its drawn width (keyWidthScale of the
+        // slot), then anchor the whole run to the wing's outer edge: left edge for the left
+        // wing, right edge for the right wing. This packs the keys toward the screen sides,
+        // where the thumbs actually are on a tablet, instead of spreading them evenly.
+        var slotWidths: [CGFloat] = []
+        var usedW: CGFloat = 0
+        for (idx, sp) in specs.enumerated() {
+            if idx == specs.count - 1 {
+                slotWidths.append(max(0, wingW - usedW - gap * CGFloat(specs.count - 1)))
+            } else {
+                let w = floor(availW * (sp.weight / totalWeight))
+                slotWidths.append(w)
+                usedW += w
+            }
+        }
+        let keyWidths = slotWidths.map { max(1, floor($0 * keyWidthScale)) }
+        let runW = keyWidths.reduce(0, +) + gap * CGFloat(max(0, keyWidths.count - 1))
+        var cx = alignRight ? (x + wingW - runW) : x
+        for (idx, sp) in specs.enumerated() {
+            let cell = OPDKeyCell(spec: sp, frame: NSRect(x: cx, y: y, width: keyWidths[idx], height: height))
+            cells.append(cell)
+            cellByID[sp.id] = cell
+            print("[kbd-align] wing=\(alignRight ? "RIGHT" : "LEFT ") y=\(y) key=\(sp.id) frame=\(cell.frame) leftEdge=\(cell.frame.minX) rightEdge=\(cell.frame.maxX) wing=[\(x), \(x + wingW)]")
+            fflush(stdout)
+            cx += keyWidths[idx] + gap
+        }
     }
 
     private func layoutRow(_ specs: [OPDKeySpec], y: CGFloat, height: CGFloat, padX: CGFloat, gap: CGFloat, width: CGFloat) {

@@ -368,6 +368,9 @@ enum OPDKeyboardLayoutBuilder {
     }
 
     private static func normalizeSplitRow(left: [OPDKeySpec], right: [OPDKeySpec], gapID: String) -> [OPDKeySpec] {
+        // Wing proportions unchanged: the user asked to keep the two wings the same
+        // width and the gaps the same as before. What changed is that the keys are smaller and
+        // each wing's keys are packed toward its outer edge (see layoutWing alignRight).
         let targetWing: CGFloat = 40.5
         let gapWeight: CGFloat = 19.0
         let leftSum = max(0.01, left.reduce(0) { $0 + $1.weight })
@@ -409,9 +412,28 @@ enum OPDKeyboardLayoutBuilder {
             var left: [OPDKeySpec] = []
             var right: [OPDKeySpec] = []
             if rIdx == 3 {
+                // Bottom row in split layout, cut at the spacebar as before. The only change
+                // is that the input-source (globe) and emoji keys move from the left wing to
+                // the right wing, just before dismiss; everything else keeps its old position.
                 let spaceIdx = filtered.firstIndex(where: { $0.role == .space }) ?? (filtered.count / 2)
-                left = Array(filtered.prefix(spaceIdx)) + [OPDKeySpec(id: "space_l", role: .space, style: .spacebar, weight: 2.3)]
-                right = [OPDKeySpec(id: "space_r", role: .space, style: .spacebar, weight: 2.3)] + Array(filtered.suffix(from: min(filtered.count, spaceIdx + 1)))
+                var leftKeys = Array(filtered.prefix(spaceIdx))
+                var rightKeys = Array(filtered.suffix(from: min(filtered.count, spaceIdx + 1)))
+
+                func isGlobe(_ k: OPDKeySpec) -> Bool { if case .globe = k.role { return true }; return false }
+                func isEmoji(_ k: OPDKeySpec) -> Bool { if case .emoji = k.role { return true }; return false }
+                func isDismiss(_ k: OPDKeySpec) -> Bool { if case .dismiss = k.role { return true }; return false }
+
+                let moved = leftKeys.filter { isGlobe($0) || isEmoji($0) }
+                leftKeys.removeAll { isGlobe($0) || isEmoji($0) }
+                // Insert them immediately before dismiss, keeping dismiss in its old place.
+                if let dismissIdx = rightKeys.firstIndex(where: isDismiss) {
+                    rightKeys.insert(contentsOf: moved, at: dismissIdx)
+                } else {
+                    rightKeys += moved
+                }
+
+                left = leftKeys + [OPDKeySpec(id: "space_l", role: .space, style: .spacebar, weight: 2.3)]
+                right = [OPDKeySpec(id: "space_r", role: .space, style: .spacebar, weight: 2.3)] + rightKeys
             } else {
                 let splitIdx = max(1, (filtered.count + 1) / 2)
                 left = Array(filtered.prefix(splitIdx))
@@ -664,22 +686,26 @@ enum OPDKeyboardLayoutBuilder {
         }
 
         if isPortrait {
-            // Portrait handheld 2-thumb: minimal 6-key bottom row, wide spacebar (~49% width!)
+            // Portrait: same bottom row as landscape — the user asked why control and option
+            // were missing in portrait and why command had moved to the right, so the portrait
+            // row now carries ctrl/opt/command on the left, matching landscape, with the
+            // spacebar narrowed to make room for them.
             var row: [OPDKeySpec] = [
-                OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.28),
-                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 1.00, sfSymbol: "globe"),
-                OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.96, sfSymbol: "face.smiling"),
+                OPDKeySpec(id: "layer_l", role: .layerSwitch(target: swTarget, label: swLabel), style: .function, weight: 1.18),
+                OPDKeySpec(id: "globe",   role: .globe, style: .function, weight: 0.98, sfSymbol: "globe"),
+                OPDKeySpec(id: "emoji",   role: .emoji, style: .function, weight: 0.92, sfSymbol: "face.smiling"),
+                OPDKeySpec(id: "ctrl_l",  role: .modifier(bit: OPDHidMod.ctrl, symbol: "control", compactLabel: "⌃"), style: .function, weight: 0.88, sfSymbol: "control"),
+                OPDKeySpec(id: "opt_l",   role: .modifier(bit: OPDHidMod.opt,  symbol: "option",  compactLabel: "⌥"), style: .function, weight: 0.88, sfSymbol: "option"),
+                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd,  symbol: "command", compactLabel: "⌘"), style: .function, weight: 0.96, sfSymbol: "command"),
             ]
             if contextKind == .url {
-                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.90))
+                // Spacebar narrowed to make room for the modifier keys.
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 3.20))
                 row.append(OPDKeySpec(id: "url_sl", role: .literalText("/"), style: .function, weight: 0.95))
             } else {
-                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 5.20))
+                row.append(OPDKeySpec(id: "space", role: .space, style: .spacebar, weight: 4.00))
             }
-            row += [
-                OPDKeySpec(id: "cmd_l",   role: .modifier(bit: OPDHidMod.cmd, symbol: "command", compactLabel: "⌘"), style: .function, weight: 1.00, sfSymbol: "command"),
-                OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.18, sfSymbol: "keyboard.chevron.compact.down"),
-            ]
+            row.append(OPDKeySpec(id: "dismiss", role: .dismiss, style: .function, weight: 1.15, sfSymbol: "keyboard.chevron.compact.down"))
             return row
         }
 

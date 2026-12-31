@@ -341,6 +341,24 @@ final class OPDKeyboardBackdropView: NSView {
         applyAppearanceAndLayout()
     }
 
+    /// Split layout: the two card frames, in this view's own coordinate space, derived from
+    /// the keys that will be drawn on them so the background hugs the keys instead of being a
+    /// fixed fraction of the container. Nil falls back to the fixed 40.5% wings.
+    private var splitCardFrames: (left: CGRect, right: CGRect)?
+
+    /// Tells the backdrop where the split keys actually are. The frames are in this view's
+    /// coordinate space and already include the outer padding (equal to the inter-key gap), so
+    /// the card edges sit exactly one key-gap outside the outermost keys.
+    func setSplitCardFrames(left: CGRect, right: CGRect) {
+        splitCardFrames = (left, right)
+        applyAppearanceAndLayout()
+    }
+
+    func clearSplitCardFrames() {
+        splitCardFrames = nil
+        applyAppearanceAndLayout()
+    }
+
     private func applyAppearanceAndLayout() {
         let pal = OPDKeyboardPalette.resolve(isDark: isDark, isFloating: isFloating)
         // Slightly richer translucent body compensates for removing real-time backdrop blur
@@ -400,11 +418,20 @@ final class OPDKeyboardBackdropView: NSView {
         }
 
         if isSplit {
-            let wingW = max(120, content.width * 0.405)
             leftCard.isHidden = false
             rightCard.isHidden = false
-            styleCard(leftCard, leftSheen, frame: CGRect(x: content.minX, y: content.minY, width: wingW, height: content.height))
-            styleCard(rightCard, rightSheen, frame: CGRect(x: content.maxX - wingW, y: content.minY, width: wingW, height: content.height))
+            if let frames = splitCardFrames {
+                // Cards hug the keys: the frames come from the key layout and already include
+                // an outer padding equal to the gap between keys, so the spacing between a key
+                // and the card edge equals the spacing between two keys.
+                styleCard(leftCard, leftSheen, frame: frames.left)
+                styleCard(rightCard, rightSheen, frame: frames.right)
+            } else {
+                // Fallback before the key layout has reported its geometry.
+                let wingW = max(120, content.width * 0.405)
+                styleCard(leftCard, leftSheen, frame: CGRect(x: content.minX, y: content.minY, width: wingW, height: content.height))
+                styleCard(rightCard, rightSheen, frame: CGRect(x: content.maxX - wingW, y: content.minY, width: wingW, height: content.height))
+            }
         } else {
             leftCard.isHidden = false
             rightCard.isHidden = true
@@ -1254,6 +1281,130 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         candidateGridView.isFloating = floating
         layoutContainerSubviews(in: container.bounds.size)
         applyEffectiveAppearance(force: true)
+        syncSplitCardsToKeys()
+        // Re-fit the cards whenever the key layout finishes: the key bounding boxes are only
+        // known after rebuildLayout, so fitting any earlier used stale geometry.
+        keyView.onLayoutFinished = { [weak self] in
+            DispatchQueue.main.async { self?.syncSplitCardsToKeys() }
+        }
+    }
+
+    /// Sizes the split backdrop cards to the keys actually drawn, with the outer padding equal
+    /// to the gap between keys. This is what makes the background shrink along with smaller
+    /// keys and keeps the key-to-card-edge spacing identical to the key-to-key spacing.
+    /// Sizes the split backdrop cards to the keys drawn on them: each card is the bounding box
+    /// of its wing's keys, grown by the key gap on all four sides.
+    ///
+    /// This is deliberately the simplest possible derivation. Earlier attempts derived the
+    /// card from keyView's frame with assumed padding, or from a wing fraction of the
+    /// container, and the two never lined up with where the keys actually were — the user's
+    /// observation was that the backgrounds and the key groups were far apart in both position
+    /// and size. Taking the keys' own bounding box and adding the gap removes every assumed
+    /// coordinate: if the keys are here, the card is here plus the gap.
+    private var isPortraitNow: Bool {
+        let sf = (NSScreen.main ?? NSScreen.screens.first)?.frame ?? .zero
+        return sf.height >= sf.width
+    }
+
+    private func syncSplitCardsToKeys() {
+        guard presentationMode == .split else {
+            backdropView.clearSplitCardFrames()
+            return
+        }
+        // Portrait: split is disabled, so there are no split cards to fit.
+        if isPortraitNow {
+            backdropView.clearSplitCardFrames()
+            return
+        }
+        guard let boxes = keyView.splitKeyBoxes else {
+            backdropView.clearSplitCardFrames()
+            return
+        }
+        // Coordinate spaces (measured on sheng, 1524x1016 landscape):
+        //   containerView.bounds   = (0, 0, 1320, 336)
+        //   backdropView.frame     = (0, 0, 1320, 336)   <- same space as the container
+        //   keyView.frame          = (4, 4, 1312, 284)   <- origin (4,4) in the container
+        // Key frames are reported in keyView space, so a key at keyView (kx, ky) is at
+        // container (kx + 4, ky + 4). The cards are drawn in the backdrop, which shares the
+        // container's space, so the shift by 4 is required — but the previous version applied
+        // it in the wrong direction relative to the gap, which pushed the left card to x=-4
+        // (outside the backdrop) and left both cards not covering their keys.
+        let keyInset: CGFloat = 4
+        let gap: CGFloat = keyView.splitKeyGap
+        let containerBounds = backdropView.bounds
+        let isPortraitScreen = (NSScreen.main?.frame.height ?? 0) >= (NSScreen.main?.frame.width ?? 1)
+
+        // The keys' bounding box in container coordinates.
+        func keysInContainer(_ box: CGRect) -> CGRect {
+            box.offsetBy(dx: keyInset, dy: keyInset)
+        }
+
+        // The card must also enclose the top bar's buttons (undo / redo / paste / more).
+        // Those live in topBarView, which sits above keyView, so a card sized only to the
+        // keys left them outside the background — reported on sheng as the four top buttons
+        // sitting outside the cards. Extend the card's vertical span to cover the top bar as
+        // well: from the top bar's top edge down to the keys' bottom edge.
+        let topBarTop = topBarView.frame.maxY
+        let keysBottomInContainer = boxes.left.maxY + keyInset   // same vertical span both wings
+        // Card = that box grown by `gap` on all four sides, clamped to the container so it can
+        // never be drawn outside the backdrop. The keys themselves are laid out with their own
+        // outer padding of `gap` inside keyView (see layoutWing), so the card always contains
+        // them with exactly `gap` of margin.
+        func cardFrame(for box: CGRect) -> CGRect {
+            let k = keysInContainer(box)
+            // Horizontal: the keys' own extent, grown by the gap on both sides.
+            let x = k.minX - gap
+            let w = k.width + gap * 2
+            // Vertical: the card must enclose BOTH the keys and the top bar's buttons
+            // (undo / redo / paste / more). Measured on sheng:
+            //   containerView.bounds = (0, 0, 1320, 336)
+            //   topBarView.frame    = (4, 288, 1312, 44)   -> y 288..332
+            //   keys (container)    = y 12..274
+            // So the union of what must be enclosed is y 12..332, and the card adds `gap` on
+            // each side — which would reach y 340, past the container's top at 336. The card
+            // is therefore clamped to the container, and the top padding is trimmed rather
+            // than letting the card escape the backdrop.
+            let enclosureTop = max(k.maxY, topBarTop)     // highest point to enclose
+            let enclosureBottom = k.minY                   // lowest point to enclose
+            let rawTop = enclosureTop + gap
+            let rawBottom = enclosureBottom - gap
+            let top = min(rawTop, containerBounds.maxY)    // never above the container
+            let bottom = max(rawBottom, 0)                 // never below it
+            var f = CGRect(x: x, y: bottom, width: w, height: top - bottom)
+            f.origin.x = max(0, f.origin.x)
+            f.size.width = min(f.size.width, containerBounds.maxX - f.origin.x)
+            return f
+        }
+
+        let lf = cardFrame(for: boxes.left)
+        let rf = cardFrame(for: boxes.right)
+
+        // Verify the enclosure numerically: report whether each card actually contains its keys.
+        func encloses(_ card: CGRect, _ box: CGRect) -> Bool {
+            let k = keysInContainer(box)
+            return card.minX <= k.minX + 0.5 && card.maxX >= k.maxX - 0.5
+                && card.minY <= k.minY + 0.5 && card.maxY >= k.maxY - 0.5
+        }
+        print("[kbd-geom] keyView.frame=\(keyView.frame) topBarView.frame=\(topBarView.frame) backdropView.bounds=\(containerBounds)")
+        print("[kbd-geom] keys(container space) left=\(keysInContainer(boxes.left)) right=\(keysInContainer(boxes.right)) gap=\(gap)")
+        print("[kbd-geom] cards(backdrop space) left=\(lf) right=\(rf)")
+        print("[kbd-geom] left card encloses keys: \(encloses(lf, boxes.left))  right card encloses keys: \(encloses(rf, boxes.right))")
+        fflush(stdout)
+
+        if isPortraitScreen {
+            // Portrait: the user asked for the wings to keep the landscape size with only the
+            // gap between them reduced, so the two cards are placed adjacent in the middle
+            // rather than flush to opposite edges.
+            let totalW = lf.width + rf.width + 12
+            let startX = (containerBounds.width - totalW) / 2
+            let portraitLeft = CGRect(x: startX, y: lf.origin.y, width: lf.width, height: lf.height)
+            let portraitRight = CGRect(x: startX + lf.width + 12, y: rf.origin.y, width: rf.width, height: rf.height)
+            print("[kbd-geom] portrait cards: left=\(portraitLeft) right=\(portraitRight)")
+            fflush(stdout)
+            backdropView.setSplitCardFrames(left: portraitLeft, right: portraitRight)
+        } else {
+            backdropView.setSplitCardFrames(left: lf, right: rf)
+        }
     }
 
     private func topBarHeight(floating: Bool) -> CGFloat {
@@ -1437,14 +1588,24 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         guard !didWarmUp else { return }
         didWarmUp = true
         let t0 = CACurrentMediaTime()
+        // Suppress re-layout while several properties that each trigger one are set, then
+        // lay out once at the end. Setting isPortrait, the panel frame and the container
+        // subviews separately each ran a full rebuild, and on sheng that produced six
+        // overlapping layouts with different bounds and portrait flags — leaving the keys
+        // misaligned on screen.
+        keyView.suppressLayout = true
+        defer { keyView.suppressLayout = false }
         if let sf = (NSScreen.main ?? NSScreen.screens.first)?.frame {
-            keyView.isPortrait = (sf.height >= sf.width)
+            let portrait = (sf.height >= sf.width)
+        if keyView.isPortrait != portrait { keyView.isPortrait = portrait }
         }
         let target = computeTargetFrame()
         if panel.frame != target {
             panel.setFrame(target, display: false)
         }
         layoutContainerSubviews(in: target.size)
+        keyView.suppressLayout = false
+        keyView.rebuildLayout()
         keyView.syncAllLayersNow()
         keyView.warmUpAudioAndSymbols()
         guard !isVisible else { return }
@@ -1733,7 +1894,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let scr = NSScreen.main ?? NSScreen.screens.first
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
-        keyView.isPortrait = (sf.height >= sf.width)
+        let portrait = (sf.height >= sf.width)
+        if keyView.isPortrait != portrait { keyView.isPortrait = portrait }
 
         let ff = perfContext?.focusedFrameInScreen ?? focusMonitor?.lastFocusedFrameInScreen ?? .zero
 
@@ -1931,6 +2093,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
         let sf = scr?.frame ?? NSRect(x: 0, y: 0, width: 672, height: 1008)
         let vf = scr?.visibleFrame ?? sf
+        // Portrait: the split thumb layout is disabled in portrait (see below), so the panel
+        // is sized by the docked branch instead.
+        let isPortraitScreen = sf.height >= sf.width
 
         if presentationMode == .floating {
             let w: CGFloat = min(352, vf.width - 16)
@@ -1943,15 +2108,60 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             origin.y = min(max(origin.y, sf.minY + 6), vf.maxY - h - 6)
             floatingOrigin = origin
             return NSRect(origin: NSPoint(x: round(origin.x), y: round(origin.y)), size: NSSize(width: round(w), height: round(h)))
-        } else if presentationMode == .split {
-            // Split Thumb Keyboard (iPadOS style): full-width frame with 22% transparent trackpad center gap
-            let marginX: CGFloat = 6
-            let marginBottom: CGFloat = 6
-            let w = min(vf.width - marginX * 2, 1180)
+        } else if presentationMode == .split && !isPortraitScreen {
+            // Split Thumb Keyboard (iPadOS style): the two wings sit close to the left and
+            // right screen edges, symmetrically, and clear of the Dock.
+            //
+            // Two things the earlier version got wrong on sheng (1524x1016 landscape):
+            //  * it was centred in a 980 pt panel, putting its left edge 272 pt from the
+            //    screen edge — the inner keys were out of thumb reach on a tablet;
+            //  * it ignored the Dock, which on this device occupies 90 pt on the left
+            //    (visible frame starts at x=90), so the left wing sat under the Dock.
+            //
+            // The side margin is taken from whatever the Dock is occupying on either side,
+            // using the visible frame, and is applied symmetrically so both wings look
+            // balanced. WING_KEY_SCALE shrinks the keys slightly so they stay comfortable
+            // to tap while leaving a generous centre gap for the thumbs.
+            let dockLeft = max(0, vf.minX - sf.minX)
+            let dockRight = max(0, sf.maxX - vf.maxX)
+            let dockBottom = max(0, vf.minY - sf.minY)
+            // One symmetric side margin: clear the Dock on whichever side it is on, plus a
+            // little breathing room beyond it, so the wings never sit against the screen edge.
+            let dockSide = max(dockLeft, dockRight)
+            let marginX = dockSide + 12          // symmetric, Dock clearance + breathing room
+            let marginBottom = max(6, dockBottom + 6)
+            let isPortraitScreen = sf.height >= sf.width
+
+            // Landscape: unchanged — the user confirmed the current landscape layout is right.
+            //
+            // Portrait: the user asked for the two wings to keep the *same size* as in
+            // landscape, with only the gap between them reduced. Sizing the wings as a
+            // fraction of the portrait width (what happened before) shrank them, which is what
+            // was wrong. So the wing width is taken from the landscape layout and reused, and
+            // the panel is made just wide enough to hold both wings plus a small centre gap.
             let rawH = sf.height * 0.34
             let h = min(max(rawH, 240), min(336, sf.height * 0.37))
-            let x = sf.midX - w * 0.5
             let y = sf.minY + marginBottom
+
+            if isPortraitScreen {
+                // Portrait: the user asked for the two wings to keep the landscape size with
+                // only the gap between them reduced.
+                //
+                // The first attempt produced a 1081 pt wide panel on a 926 pt visible screen,
+                // so the panel ran off the screen and the keys sat against the screen edge —
+                // reported as "按钮贴到屏幕边缘了". The landscape wings cannot both fit at full
+                // width in portrait, so the panel is sized to the screen's available width and
+                // the wings share it equally, keeping them as close to the landscape size as
+                // the screen allows, with only a small gap between them.
+                let available = vf.width          // visible width, Dock already excluded
+                let sideMargin: CGFloat = 8
+                let w = min(available - sideMargin * 2, sf.width - sideMargin * 2)
+                let x = sf.minX + (sf.width - w) / 2
+                return NSRect(x: round(x), y: round(y), width: round(w), height: round(h))
+            }
+
+            let w = sf.width - marginX * 2      // equal margins both sides (unchanged)
+            let x = sf.minX + marginX            // symmetric, not centred-and-narrow
             return NSRect(x: round(x), y: round(y), width: round(w), height: round(h))
         } else {
             // Docked full-width iPadOS keyboard: 30%..35% screen height across 2.0x / 2.5x / 2.625x & portrait/landscape
@@ -1970,7 +2180,8 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         let target = computeTargetFrame()
         let scr = opdBuiltinNSScreen(displayID: bridge?.builtinDisplayID ?? 0)
         if let sf = scr?.frame {
-            keyView.isPortrait = (sf.height >= sf.width)
+            let portrait = (sf.height >= sf.width)
+        if keyView.isPortrait != portrait { keyView.isPortrait = portrait }
         }
         if animated {
             panel.setFrame(target, display: true, animate: false)
@@ -2043,7 +2254,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     private func updateBackdrop() {
         let radius: CGFloat = (presentationMode == .floating) ? 22 : 20
-        let split = (presentationMode == .split)
+        // Split only in landscape: portrait uses one full-width background (user's decision).
+        let sf = (NSScreen.main ?? NSScreen.screens.first)?.frame ?? .zero
+        let portrait = sf.height >= sf.width
+        let split = (presentationMode == .split) && !portrait
         let floating = (presentationMode == .floating)
         guard lastBackdropDark != effectiveDark || lastBackdropFloating != floating || lastBackdropRadius != radius || lastBackdropSplit != split else { return }
         lastBackdropDark = effectiveDark
